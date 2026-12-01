@@ -5,7 +5,7 @@ import { calculateDailyLoan, validateDailyLoanInput, TERM_OPTIONS } from "../lib
 import { fetchCollectors, type Collector } from "../lib/cashService";
 import {
   createManagedLoan, editManagedLoan, fetchBorrower, fetchBorrowers,
-  fetchLoanHistory, fetchLoans, removeBorrower, removeLoan, saveBorrower,
+  fetchLoanHistory, fetchLoans, recordLoanRepayment, reverseLoanRepayment, removeBorrower, removeLoan, saveBorrower,
   updateLoanStatus, type Borrower, type BorrowerInput, type InstallmentInput,
   type LoanInput, type LoanProduct, type LoanStatus, type ManagedLoan,
 } from "../lib/borrowerLoanService";
@@ -150,6 +150,14 @@ export function LoansPage() {
   const [installments, setInstallments] = useState<Record<string, unknown>[]>([]);
   const [detailPayments, setDetailPayments] = useState<Record<string, unknown>[]>([]);
   const [hasRelease, setHasRelease] = useState(false);
+  const [paymentOpen, setPaymentOpen] = useState(false);
+  const [paymentAmount, setPaymentAmount] = useState("");
+  const [paymentDate, setPaymentDate] = useState(todayIso());
+  const [paymentReference, setPaymentReference] = useState("");
+  const [paymentNote, setPaymentNote] = useState("");
+  const [paymentReceipt, setPaymentReceipt] = useState<string | null>(null);
+  const [paymentGroupId, setPaymentGroupId] = useState<string | null>(null);
+  const [canReversePayments, setCanReversePayments] = useState(false);
   const [draft, setDraft] = useState<Draft>(() => ({ ...blankDraft, borrowerId: new URLSearchParams(window.location.search).get("borrower") ?? "" }));
   const [step, setStep] = useState(1);
   const [search, setSearch] = useState("");
@@ -175,19 +183,27 @@ export function LoansPage() {
   useEffect(() => {
     if (!id || id === "new") return;
     let active = true;
-    void Promise.all([
+    void (async () => {
+      if (selectedLoan?.account_type === "in_house" && selectedLoan.status === "active") {
+        const assessed = await supabase.rpc("assess_loan_penalties", { p_loan_id: id });
+        if (!active) return;
+        if (assessed.error) setError(assessed.error.message);
+      }
+      const [schedule, payments, release, admin] = await Promise.all([
       supabase.from("loan_installments").select("*").eq("loan_id", id).order("installment_no"),
       supabase.from("loan_repayments").select("*").eq("loan_id", id).order("paid_on", { ascending: false }),
       supabase.from("cash_ledger").select("id", { head: true, count: "exact" }).eq("loan_id", id).eq("type", "release"),
-    ]).then(([schedule, payments, release]) => {
+      supabase.rpc("is_admin"),
+      ]);
       if (!active) return;
       setError(schedule.error?.message ?? payments.error?.message ?? release.error?.message ?? null);
       setInstallments((schedule.data ?? []) as Record<string, unknown>[]);
       setDetailPayments((payments.data ?? []) as Record<string, unknown>[]);
       setHasRelease((release.count ?? 0) > 0);
-    });
+      setCanReversePayments(Boolean(admin.data));
+    })();
     return () => { active = false; };
-  }, [id, revision]);
+  }, [id, revision, selectedLoan?.account_type, selectedLoan?.status]);
   const borrower = borrowers.find((person) => person.id === draft.borrowerId);
   const principal = Number(draft.principal) || 0;
   const termMonths = Number(draft.term) || 0;
@@ -242,6 +258,11 @@ export function LoansPage() {
     const matchesSearch = `${person?.full_name ?? loan.borrower_name} ${loan.borrower_phone ?? ""}`.toLowerCase().includes(search.toLowerCase());
     return matchesSearch && (filter === "all" || (filter === "overdue" ? Boolean(loan.due_on && loan.due_on < todayIso() && loan.status === "active") : loan.status === filter || loan.account_type === filter));
   });
+  const visibleDetailPayments = detailPayments.filter((payment, index, rows) =>
+    !payment.payment_group_id || rows.findIndex((row) => row.payment_group_id === payment.payment_group_id) === index);
+  const receiptTotal = (payment: Record<string, unknown>) => payment.payment_group_id
+    ? detailPayments.filter((row) => row.payment_group_id === payment.payment_group_id).reduce((sum, row) => sum + Number(row.amount ?? 0), 0)
+    : Number(payment.amount ?? 0);
   const editing = selectedLoan && !hasRelease && !repayments.has(selectedLoan.id) && !selectedLoan.amount_paid;
   const beginEdit = (loan: ManagedLoan) => {
     const person = borrowers.find((item) => item.id === loan.borrower_id);
@@ -270,7 +291,7 @@ export function LoansPage() {
       advance_payment: Number(draft.advPayment) || 0,
       passbook_fee: Number(draft.passbookFee) || 0,
       daily_payment_amount: dailyResult?.dailyPaymentRounded ?? null,
-      outstanding_balance: principal + totalInterest, remarks: draft.remarks,
+      outstanding_balance: principal + totalInterest, total_interest: totalInterest, remarks: draft.remarks,
       installments: schedule, disburse: draft.disburse,
     };
     const editId = new URLSearchParams(window.location.search).get("edit");
@@ -283,6 +304,52 @@ export function LoansPage() {
   const deleteSelected = async () => {
     if (!selectedLoan || !window.confirm("Permanently delete this unserviced loan and its schedule?")) return;
     const result = await removeLoan(selectedLoan.id); if (result.error) { setError(result.error); return; } navigate("/loans"); setRevision((n) => n + 1);
+  };
+  const paymentPreview = (() => {
+    if (!selectedLoan || selectedLoan.account_type !== "in_house") return { allocations: [], unapplied: Number(paymentAmount) || 0 };
+    let remaining = Math.round((Number(paymentAmount) || 0) * 100) / 100;
+    const allocations: { installment_id: string; principal: number; interest: number; penalty: number }[] = [];
+    const cents = (n: number) => Math.max(0, Math.round(n * 100));
+    for (const row of installments.slice().sort((a, b) => Number(a.installment_no) - Number(b.installment_no))) {
+      if (remaining <= 0) break;
+      if (String(row.status) === "waived") continue;
+      let p = cents(Number(row.expected_principal) - Number(row.principal_paid ?? 0));
+      let i = cents(Number(row.expected_interest) - Number(row.interest_paid ?? 0));
+      const daysLate = Math.floor((Date.parse(paymentDate) - Date.parse(String(row.due_on))) / 86400000);
+      const assessed = Number(row.penalty_assessed ?? 0) || (daysLate > 7 ? Math.round((p + i) * 0.06) / 100 : 0);
+      let pen = cents(assessed - Number(row.penalty_paid ?? 0));
+      const takePenalty = Math.min(cents(remaining), pen); pen -= takePenalty; remaining -= takePenalty / 100;
+      const takeInterest = Math.min(cents(remaining), i); i -= takeInterest; remaining -= takeInterest / 100;
+      const takePrincipal = Math.min(cents(remaining), p); p -= takePrincipal; remaining -= takePrincipal / 100;
+      const paidPenalty = Math.min(cents(assessed - Number(row.penalty_paid ?? 0)), takePenalty);
+      if (takePenalty + takeInterest + takePrincipal > 0) allocations.push({ installment_id: String(row.id), principal: takePrincipal / 100, interest: takeInterest / 100, penalty: paidPenalty / 100 });
+    }
+    return { allocations, unapplied: Math.round(remaining * 100) / 100 };
+  })();
+  const postPayment = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!selectedLoan) return;
+    const amount = Math.round(Number(paymentAmount) * 100) / 100;
+    if (amount <= 0 || paymentPreview.unapplied > 0.001 || !paymentPreview.allocations.length) { setError("Payment must be positive and fully covered by remaining installments."); return; }
+    setBusy(true); setError(null);
+    const groupId = paymentGroupId ?? crypto.randomUUID();
+    if (!paymentGroupId) setPaymentGroupId(groupId);
+    const result = await recordLoanRepayment({ payment_group_id: groupId, loan_id: selectedLoan.id, amount, paid_on: paymentDate, reference: paymentReference, note: paymentNote, allocations: paymentPreview.allocations });
+    setBusy(false);
+    if (result.error) { setError(result.error); return; }
+    setPaymentReceipt(result.data);
+    setPaymentOpen(false);
+    setPaymentAmount(""); setPaymentReference(""); setPaymentNote(""); setPaymentGroupId(null);
+    setRevision((n) => n + 1);
+  };
+  const reversePayment = async (groupId: string) => {
+    const reason = window.prompt("Why is this receipt being reversed? This will create a cash-out record.");
+    if (!reason?.trim()) return;
+    setBusy(true); setError(null);
+    const result = await reverseLoanRepayment(groupId, reason.trim());
+    setBusy(false);
+    if (result.error) { setError(result.error); return; }
+    setRevision((n) => n + 1);
   };
 
   return <div className="page borrower-workspace">
@@ -311,13 +378,15 @@ export function LoansPage() {
       </form>
     </> : selectedLoan ? <>
       <div className="workspace-back"><Link to="/loans">← Loan portfolio</Link><span className={`status-chip status-${selectedLoan.status}`}>{selectedLoan.status.replace("_", " ")}</span></div>
-      <section className="loan-detail-hero panel"><div className="loan-detail-summary"><span className="profile-avatar">₱</span><div><p className="eyebrow">{selectedLoan.account_type === "daily" ? "Daily loan" : "In-house loan"} · {selectedLoan.id.slice(0, 8).toUpperCase()}</p><h2>{borrowers.find((person) => person.id === selectedLoan.borrower_id)?.full_name ?? selectedLoan.borrower_name}</h2><p>{selectedLoan.borrower_phone || "No phone number"} · Issued {selectedLoan.issued_on ? formatDate(selectedLoan.issued_on) : formatDate(selectedLoan.created_at.slice(0, 10))}</p></div></div><div className="loan-balance"><span>Outstanding</span><strong>{formatCurrency(selectedLoan.outstanding_balance ?? Math.max(0, selectedLoan.principal - selectedLoan.amount_paid))}</strong><small>Original principal {formatCurrency(selectedLoan.principal)}</small></div><div className="workspace-actions">{editing && <button className="button-secondary" type="button" onClick={() => beginEdit(selectedLoan)}>Edit terms</button>}{selectedLoan.status === "active" ? <button className="button-secondary" type="button" onClick={() => void changeStatus("closed")}>Mark closed</button> : selectedLoan.status === "closed" && <button className="button-secondary" type="button" onClick={() => void changeStatus("active")}>Reopen</button>}{selectedLoan.status === "active" && <button className="button-danger" type="button" onClick={() => void changeStatus("written_off")}>Write off</button>}{!hasRelease && !repayments.has(selectedLoan.id) && selectedLoan.amount_paid === 0 && <button className="button-danger" type="button" onClick={() => void deleteSelected()}>Delete</button>}</div></section>
+      <section className="loan-detail-hero panel"><div className="loan-detail-summary"><span className="profile-avatar">₱</span><div><p className="eyebrow">{selectedLoan.account_type === "daily" ? "Daily loan" : "In-house loan"} · {selectedLoan.id.slice(0, 8).toUpperCase()}</p><h2>{borrowers.find((person) => person.id === selectedLoan.borrower_id)?.full_name ?? selectedLoan.borrower_name}</h2><p>{selectedLoan.borrower_phone || "No phone number"} · Issued {selectedLoan.issued_on ? formatDate(selectedLoan.issued_on) : formatDate(selectedLoan.created_at.slice(0, 10))}</p></div></div><div className="loan-balance"><span>Outstanding</span><strong>{formatCurrency(selectedLoan.outstanding_balance ?? Math.max(0, selectedLoan.principal + (selectedLoan.total_interest ?? 0) - selectedLoan.amount_paid))}</strong><small>Original principal {formatCurrency(selectedLoan.principal)}</small></div><div className="workspace-actions">{selectedLoan.account_type === "in_house" && selectedLoan.status === "active" && <button className="button-primary" type="button" onClick={() => { setPaymentReceipt(null); setPaymentOpen(true); }}>Record payment</button>}{editing && <button className="button-secondary" type="button" onClick={() => beginEdit(selectedLoan)}>Edit terms</button>}{selectedLoan.status === "active" ? <button className="button-secondary" type="button" onClick={() => void changeStatus("closed")}>Mark closed</button> : selectedLoan.status === "closed" && <button className="button-secondary" type="button" onClick={() => void changeStatus("active")}>Reopen</button>}{selectedLoan.status === "active" && <button className="button-danger" type="button" onClick={() => void changeStatus("written_off")}>Write off</button>}{!hasRelease && !repayments.has(selectedLoan.id) && selectedLoan.amount_paid === 0 && <button className="button-danger" type="button" onClick={() => void deleteSelected()}>Delete</button>}</div></section>
+      {paymentReceipt && <p className="workspace-notice" role="status">Payment posted. Receipt reference: {paymentReceipt.slice(0, 8).toUpperCase()} <button className="button-secondary" type="button" onClick={() => window.print()}>Print receipt</button></p>}
+      {paymentOpen && <form className="panel loan-wizard" onSubmit={postPayment}><div className="panel-header"><div><p className="eyebrow">{selectedLoan.borrower_name} · In-house loan · Collector {collectors.find((collector) => collector.id === selectedLoan.collector_id)?.name ?? "—"}</p><h2>Record payment</h2></div><button className="button-secondary" type="button" onClick={() => setPaymentOpen(false)}>Cancel</button></div><div className="wizard-fields"><div className="form-pair"><label className="field"><span className="field-label">Amount received (PHP) *</span><input className="input" type="number" min="0.01" step="0.01" required value={paymentAmount} onChange={(e) => setPaymentAmount(e.target.value)} /></label><label className="field"><span className="field-label">Paid date *</span><input className="input" type="date" max={todayIso()} required value={paymentDate} onChange={(e) => setPaymentDate(e.target.value)} /></label></div><label className="field"><span className="field-label">Receipt / reference</span><input className="input" maxLength={120} value={paymentReference} onChange={(e) => setPaymentReference(e.target.value)} /></label><label className="field"><span className="field-label">Note</span><textarea className="input textarea" rows={2} maxLength={500} value={paymentNote} onChange={(e) => setPaymentNote(e.target.value)} /></label><div className="panel"><strong>Allocation preview</strong><p>Due installments are applied in order: penalty, interest, then principal. Overdue installments include the one-time 6% penalty after seven calendar days.</p>{paymentPreview.allocations.length ? paymentPreview.allocations.map((allocation) => { const row = installments.find((item) => String(item.id) === allocation.installment_id); return <p key={allocation.installment_id}>Installment {String(row?.installment_no)}: {formatCurrency(allocation.penalty)} penalty · {formatCurrency(allocation.interest)} interest · {formatCurrency(allocation.principal)} principal</p>; }) : <p>Enter an amount to preview the installment allocation.</p>}<strong>{paymentPreview.unapplied > 0 ? `Unapplied: ${formatCurrency(paymentPreview.unapplied)} — reduce the payment amount.` : `Applied: ${formatCurrency(Number(paymentAmount) || 0)}`}</strong></div></div><div className="wizard-footer"><button className="button-primary" disabled={busy || paymentPreview.unapplied > 0 || !paymentPreview.allocations.length}>{busy ? "Posting securely…" : "Confirm and post payment"}</button></div></form>}
       {(!editing || repayments.has(selectedLoan.id) || selectedLoan.amount_paid > 0 || hasRelease) && <p className="workspace-hint">Terms are locked after repayments or a cash release so the account history stays intact.</p>}
-      <section className="detail-columns"><article className="panel"><div className="panel-header"><div><p className="eyebrow">Payment plan</p><h2>Installments <span className="count-pill">{installments.length}</span></h2></div></div><div className="table-scroll"><table className="workspace-table"><thead><tr><th>#</th><th>Due date</th><th>Principal</th><th>Interest</th><th>Status</th></tr></thead><tbody>{installments.map((row) => <tr key={String(row.id)}><td>{String(row.installment_no)}</td><td>{formatDate(String(row.due_on))}</td><td>{formatCurrency(Number(row.expected_principal))}</td><td>{formatCurrency(Number(row.expected_interest))}</td><td><span className={`status-chip status-${String(row.status)}`}>{String(row.status)}</span></td></tr>)}</tbody></table></div></article><article className="panel"><div className="panel-header"><div><p className="eyebrow">Account activity</p><h2>Repayments <span className="count-pill">{detailPayments.length}</span></h2></div></div>{detailPayments.length ? <div className="portfolio-list">{detailPayments.map((payment) => <div className="portfolio-row" key={String(payment.id)}><span><strong>{formatDate(String(payment.paid_on))}</strong><small>{String(payment.reference || payment.note || "Payment received")}</small></span><strong>{formatCurrency(Number(payment.amount))}</strong></div>)}</div> : <div className="workspace-empty compact-empty"><span>◷</span><h3>No repayments recorded</h3><p>Payment activity will appear here as it is recorded.</p></div>}<div className="loan-terms-mini">{selectedLoan.account_type === "daily" && <><span>Daily payment (rounded up) <b>{selectedLoan.daily_payment_amount == null ? "—" : formatCurrency(selectedLoan.daily_payment_amount)}</b></span><span>Rebate <b>{formatCurrency(selectedLoan.rebate_amount)}</b></span><span>Previous balance <b>{formatCurrency(selectedLoan.previous_balance)}</b></span><span>Advance payment <b>{formatCurrency(selectedLoan.advance_payment)}</b></span><span>Passbook fee <b>{formatCurrency(selectedLoan.passbook_fee)}</b></span></>}{selectedLoan.account_type === "in_house" && <><span>Processing fee (3%) <b>{formatCurrency(selectedLoan.processing_fee)}</b></span><span>Insurance fee (2%) <b>{formatCurrency(selectedLoan.insurance_fee)}</b></span><span>Notary fee (1%) <b>{formatCurrency(selectedLoan.notarial_fee)}</b></span><span>Savings set aside (2%) <b>{formatCurrency(selectedLoan.savings_fee)}</b></span></>}<span>Interest rate <b>{((selectedLoan.interest_rate ?? 0) * 100).toFixed(2)}%</b></span><span>Maturity <b>{selectedLoan.due_on ? formatDate(selectedLoan.due_on) : "—"}</b></span><span>Net proceeds <b>{formatCurrency(selectedLoan.net_release ?? selectedLoan.principal)}</b></span></div></article></section>
+      <section className="detail-columns"><article className="panel"><div className="panel-header"><div><p className="eyebrow">Payment plan</p><h2>Installments <span className="count-pill">{installments.length}</span></h2></div></div><div className="table-scroll"><table className="workspace-table"><thead><tr><th>#</th><th>Due date</th><th>Principal left</th><th>Interest left</th><th>Penalty left</th><th>Status</th></tr></thead><tbody>{installments.map((row) => <tr key={String(row.id)}><td>{String(row.installment_no)}</td><td>{formatDate(String(row.due_on))}</td><td>{formatCurrency(Math.max(0, Number(row.expected_principal) - Number(row.principal_paid ?? 0)))}</td><td>{formatCurrency(Math.max(0, Number(row.expected_interest) - Number(row.interest_paid ?? 0)))}</td><td>{formatCurrency(Math.max(0, Number(row.penalty_assessed ?? 0) - Number(row.penalty_paid ?? 0)))}</td><td><span className={`status-chip status-${String(row.status)}`}>{String(row.status)}</span></td></tr>)}</tbody></table></div></article><article className="panel"><div className="panel-header"><div><p className="eyebrow">Account activity</p><h2>Repayments <span className="count-pill">{visibleDetailPayments.length}</span></h2></div></div>{visibleDetailPayments.length ? <div className="portfolio-list">{visibleDetailPayments.map((payment) => <div className="portfolio-row" key={String(payment.id)}><span><strong>{formatDate(String(payment.paid_on))}{payment.reversed_at ? " · Reversed" : ""}</strong><small>{String(payment.reference || payment.note || payment.reversal_reason || "Payment received")}{payment.reversed_at ? ` · ${String(payment.reversal_reason || "Reversed")}` : ""}</small>{Boolean(canReversePayments && payment.payment_group_id && !payment.reversed_at) && <button className="button-danger" type="button" disabled={busy} onClick={() => void reversePayment(String(payment.payment_group_id))}>Reverse receipt</button>}</span><strong>{formatCurrency(receiptTotal(payment))}</strong></div>)}</div> : <div className="workspace-empty compact-empty"><span>◷</span><h3>No repayments recorded</h3><p>Payment activity will appear here as it is recorded.</p></div>}<div className="loan-terms-mini">{selectedLoan.account_type === "daily" && <><span>Daily payment (rounded up) <b>{selectedLoan.daily_payment_amount == null ? "—" : formatCurrency(selectedLoan.daily_payment_amount)}</b></span><span>Rebate <b>{formatCurrency(selectedLoan.rebate_amount)}</b></span><span>Previous balance <b>{formatCurrency(selectedLoan.previous_balance)}</b></span><span>Advance payment <b>{formatCurrency(selectedLoan.advance_payment)}</b></span><span>Passbook fee <b>{formatCurrency(selectedLoan.passbook_fee)}</b></span></>}{selectedLoan.account_type === "in_house" && <><span>Processing fee (3%) <b>{formatCurrency(selectedLoan.processing_fee)}</b></span><span>Insurance fee (2%) <b>{formatCurrency(selectedLoan.insurance_fee)}</b></span><span>Notary fee (1%) <b>{formatCurrency(selectedLoan.notarial_fee)}</b></span><span>Savings set aside (2%) <b>{formatCurrency(selectedLoan.savings_fee)}</b></span></>}<span>Total interest <b>{formatCurrency(selectedLoan.total_interest ?? 0)}</b></span><span>Interest rate <b>{((selectedLoan.interest_rate ?? 0) * 100).toFixed(2)}%</b></span><span>Maturity <b>{selectedLoan.due_on ? formatDate(selectedLoan.due_on) : "—"}</b></span><span>Net proceeds <b>{formatCurrency(selectedLoan.net_release ?? selectedLoan.principal)}</b></span></div></article></section>
     </> : <>
       <section className="portfolio-metrics"><div className="metric-card"><span>Accounts</span><strong>{loans.length}</strong><small>All products</small></div><div className="metric-card"><span>Active loans</span><strong>{loans.filter((loan) => loan.status === "active").length}</strong><small>Currently servicing</small></div><div className="metric-card"><span>Principal portfolio</span><strong>{formatCurrency(loans.filter((loan) => loan.status === "active").reduce((sum, loan) => sum + (loan.outstanding_balance ?? Math.max(0, loan.principal - loan.amount_paid)), 0))}</strong><small>Active outstanding balance</small></div></section>
       <section className="panel loan-directory"><div className="panel-header"><div><p className="eyebrow">Account management</p><h2>Loan portfolio</h2></div><div className="portfolio-controls"><input className="input directory-search" aria-label="Search loans" placeholder="Search borrower" value={search} onChange={(e) => setSearch(e.target.value)} /><select className="input filter-select" aria-label="Filter loans" value={filter} onChange={(e) => setFilter(e.target.value)}><option value="all">All loans</option><option value="active">Active</option><option value="closed">Closed</option><option value="written_off">Written off</option><option value="overdue">Past maturity</option><option value="daily">Daily product</option><option value="in_house">In-house product</option></select></div></div>
-        {loading ? <div className="workspace-loading">Loading loan portfolio…</div> : visibleLoans.length ? <div className="table-scroll"><table className="workspace-table loan-table"><thead><tr><th>Borrower</th><th>Product</th><th>Issued</th><th>Due</th><th>Principal</th><th>Paid</th><th>Balance</th><th>Status</th><th /></tr></thead><tbody>{visibleLoans.map((loan) => { const person = borrowers.find((item) => item.id === loan.borrower_id); const overdue = loan.status === "active" && Boolean(loan.due_on && loan.due_on < todayIso()); return <tr key={loan.id}><td><Link className="table-person" to={`/loans/${loan.id}`}><strong>{person?.full_name ?? loan.borrower_name}</strong><small>{loan.borrower_phone ?? person?.phone ?? "No phone"}</small></Link></td><td><span className="product-chip">{loan.account_type === "daily" ? "Daily" : "In-house"}</span></td><td>{loan.issued_on ? formatDate(loan.issued_on) : "—"}</td><td className={overdue ? "overdue-text" : ""}>{loan.due_on ? formatDate(loan.due_on) : "—"}</td><td>{formatCurrency(loan.principal)}</td><td>{formatCurrency(Math.max(loan.amount_paid, repayments.get(loan.id) ?? 0))}</td><td>{formatCurrency(loan.outstanding_balance ?? Math.max(0, loan.principal - loan.amount_paid))}</td><td><span className={`status-chip status-${overdue ? "overdue" : loan.status}`}>{overdue ? "past due" : loan.status.replace("_", " ")}</span></td><td><Link className="row-open" aria-label={`Open loan for ${person?.full_name ?? loan.borrower_name}`} to={`/loans/${loan.id}`}>↗</Link></td></tr>; })}</tbody></table></div> : <div className="workspace-empty"><span>⌁</span><h3>{search || filter !== "all" ? "No matching loans" : "No loans in the portfolio yet"}</h3><p>Create a borrower-linked loan and its repayment schedule in one guided flow.</p><Link className="button-primary button-link" to="/loans/new">Create first loan</Link></div>}
+        {loading ? <div className="workspace-loading">Loading loan portfolio…</div> : visibleLoans.length ? <div className="table-scroll"><table className="workspace-table loan-table"><thead><tr><th>Borrower</th><th>Product</th><th>Issued</th><th>Due</th><th>Principal</th><th>Total interest</th><th>Paid</th><th>Balance</th><th>Status</th><th /></tr></thead><tbody>{visibleLoans.map((loan) => { const person = borrowers.find((item) => item.id === loan.borrower_id); const overdue = loan.status === "active" && Boolean(loan.due_on && loan.due_on < todayIso()); return <tr key={loan.id}><td><Link className="table-person" to={`/loans/${loan.id}`}><strong>{person?.full_name ?? loan.borrower_name}</strong><small>{loan.borrower_phone ?? person?.phone ?? "No phone"}</small></Link></td><td><span className="product-chip">{loan.account_type === "daily" ? "Daily" : "In-house"}</span></td><td>{loan.issued_on ? formatDate(loan.issued_on) : "—"}</td><td className={overdue ? "overdue-text" : ""}>{loan.due_on ? formatDate(loan.due_on) : "—"}</td><td>{formatCurrency(loan.principal)}</td><td>{formatCurrency(loan.total_interest ?? 0)}</td><td>{formatCurrency(Math.max(loan.amount_paid, repayments.get(loan.id) ?? 0))}</td><td>{formatCurrency(loan.outstanding_balance ?? Math.max(0, loan.principal - loan.amount_paid))}</td><td><span className={`status-chip status-${overdue ? "overdue" : loan.status}`}>{overdue ? "past due" : loan.status.replace("_", " ")}</span></td><td><Link className="row-open" aria-label={`Open loan for ${person?.full_name ?? loan.borrower_name}`} to={`/loans/${loan.id}`}>↗</Link></td></tr>; })}</tbody></table></div> : <div className="workspace-empty"><span>⌁</span><h3>{search || filter !== "all" ? "No matching loans" : "No loans in the portfolio yet"}</h3><p>Create a borrower-linked loan and its repayment schedule in one guided flow.</p><Link className="button-primary button-link" to="/loans/new">Create first loan</Link></div>}
       </section>
     </>}
   </div>;

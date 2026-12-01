@@ -31,6 +31,7 @@ export interface ManagedLoan {
   contract_months: number | null;
   amount_paid: number;
   outstanding_balance: number | null;
+  total_interest: number | null;
   processing_fee: number;
   insurance_fee: number;
   notarial_fee: number;
@@ -90,6 +91,7 @@ export interface LoanInput {
   passbook_fee: number;
   daily_payment_amount: number | null;
   outstanding_balance: number;
+  total_interest: number;
   remarks: string;
   installments: InstallmentInput[];
   disburse: boolean;
@@ -98,6 +100,23 @@ export interface LoanInput {
 export interface RepaymentSummary {
   loan_id: string;
   total: number;
+}
+
+export interface LoanPaymentAllocation {
+  installment_id: string;
+  principal: number;
+  interest: number;
+  penalty: number;
+}
+
+export interface LoanPaymentInput {
+  payment_group_id: string;
+  loan_id: string;
+  amount: number;
+  paid_on: string;
+  reference: string;
+  note: string;
+  allocations: LoanPaymentAllocation[];
 }
 
 export interface ServiceResult<T> {
@@ -154,6 +173,7 @@ export async function fetchLoans(): Promise<ServiceResult<ManagedLoan[]>> {
     principal: Number((row as Record<string, unknown>).principal ?? 0),
     amount_paid: Number((row as Record<string, unknown>).amount_paid ?? 0),
     outstanding_balance: row.outstanding_balance == null ? null : Number(row.outstanding_balance),
+    total_interest: row.total_interest == null ? null : Number(row.total_interest),
     processing_fee: Number(row.processing_fee ?? 0), insurance_fee: Number(row.insurance_fee ?? 0),
     notarial_fee: Number(row.notarial_fee ?? 0), savings_fee: Number(row.savings_fee ?? 0),
     apply_processing_fee: Boolean(row.apply_processing_fee),
@@ -169,16 +189,34 @@ export async function fetchLoans(): Promise<ServiceResult<ManagedLoan[]>> {
 }
 
 export async function fetchLoanHistory(): Promise<ServiceResult<RepaymentSummary[]>> {
-  const { data, error } = await supabase.from("loan_repayments").select("loan_id, amount");
+  const { data, error } = await supabase.from("loan_repayments").select("loan_id, amount, reversed_at");
   if (error) return resultError(error.message);
   const sums = new Map<string, number>();
-  for (const row of data ?? []) sums.set(String(row.loan_id), (sums.get(String(row.loan_id)) ?? 0) + Number(row.amount));
+  for (const row of data ?? []) if (!row.reversed_at) sums.set(String(row.loan_id), (sums.get(String(row.loan_id)) ?? 0) + Number(row.amount));
   return { data: Array.from(sums, ([loan_id, total]) => ({ loan_id, total })), error: null };
+}
+
+export async function recordLoanRepayment(input: LoanPaymentInput): Promise<ServiceResult<string>> {
+  const { data, error } = await supabase.rpc("record_loan_repayment", {
+    p_payment_group_id: input.payment_group_id, p_loan_id: input.loan_id,
+    p_amount: input.amount, p_paid_on: input.paid_on, p_reference: input.reference || null,
+    p_note: input.note || null, p_allocations: input.allocations,
+  });
+  if (error) return resultError(error.message);
+  return { data: String(data), error: null };
+}
+
+export async function reverseLoanRepayment(groupId: string, reason: string): Promise<ServiceResult<string>> {
+  const { data, error } = await supabase.rpc("reverse_loan_repayment", {
+    p_payment_group_id: groupId, p_reason: reason,
+  });
+  if (error) return resultError(error.message);
+  return { data: String(data), error: null };
 }
 
 export async function createManagedLoan(input: LoanInput): Promise<ServiceResult<string>> {
   const payload = loanPayload(input);
-  const { data, error } = await supabase.rpc("create_managed_loan_with_savings", {
+  const { data, error } = await supabase.rpc("create_managed_loan_with_interest", {
     p_loan: payload,
     p_installments: input.installments,
     p_disburse: input.disburse,
@@ -201,6 +239,7 @@ function loanPayload(input: LoanInput): Record<string, unknown> {
     apply_notarial_fee: input.apply_notarial_fee,
     apply_savings_fee: input.apply_savings_fee,
     net_release: input.net_release, outstanding_balance: input.outstanding_balance,
+    total_interest: input.total_interest,
     rebate_amount: input.rebate_amount, previous_balance: input.previous_balance,
     advance_payment: input.advance_payment, passbook_fee: input.passbook_fee,
     daily_payment_amount: input.daily_payment_amount,
@@ -209,7 +248,7 @@ function loanPayload(input: LoanInput): Record<string, unknown> {
 }
 
 export async function editManagedLoan(id: string, input: LoanInput): Promise<ServiceResult<true>> {
-  const { error } = await supabase.rpc("update_managed_loan_with_savings", {
+  const { error } = await supabase.rpc("update_managed_loan_with_interest", {
     p_loan_id: id, p_loan: loanPayload(input), p_installments: input.installments,
   });
   if (error) return resultError(error.message);
