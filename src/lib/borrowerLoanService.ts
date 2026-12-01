@@ -31,6 +31,10 @@ export interface ManagedLoan {
   contract_months: number | null;
   amount_paid: number;
   outstanding_balance: number | null;
+  principal_paid: number | null;
+  interest_paid: number | null;
+  principal_balance: number | null;
+  total_paid: number | null;
   total_interest: number | null;
   processing_fee: number;
   insurance_fee: number;
@@ -173,6 +177,10 @@ export async function fetchLoans(): Promise<ServiceResult<ManagedLoan[]>> {
     principal: Number((row as Record<string, unknown>).principal ?? 0),
     amount_paid: Number((row as Record<string, unknown>).amount_paid ?? 0),
     outstanding_balance: row.outstanding_balance == null ? null : Number(row.outstanding_balance),
+    principal_paid: row.principal_paid == null ? null : Number(row.principal_paid),
+    interest_paid: row.interest_paid == null ? null : Number(row.interest_paid),
+    principal_balance: row.principal_balance == null ? null : Number(row.principal_balance),
+    total_paid: row.total_paid == null ? null : Number(row.total_paid),
     total_interest: row.total_interest == null ? null : Number(row.total_interest),
     processing_fee: Number(row.processing_fee ?? 0), insurance_fee: Number(row.insurance_fee ?? 0),
     notarial_fee: Number(row.notarial_fee ?? 0), savings_fee: Number(row.savings_fee ?? 0),
