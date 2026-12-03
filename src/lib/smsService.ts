@@ -57,6 +57,20 @@ export interface SmsDispatchResult {
   error?: string;
 }
 
+export interface SmsDueRow {
+  installmentId: string;
+  loanId: string;
+  borrowerName: string;
+  borrowerPhone: string | null;
+  accountType: string;
+  collectorName: string | null;
+  installmentNo: number;
+  dueOn: string;
+  scheduledAmount: number;
+  amountRemaining: number;
+  status: string;
+}
+
 export interface ServiceResult<T> {
   data: T | null;
   error: string | null;
@@ -93,6 +107,41 @@ export async function fetchSmsLoans(): Promise<ServiceResult<SmsLoan[]>> {
     }),
     error: null,
   };
+}
+
+export async function fetchSmsDueRows(): Promise<ServiceResult<SmsDueRow[]>> {
+  const { data, error } = await supabase.from("loans")
+    .select("id,borrower_name,borrower_phone,account_type,borrower:borrowers(full_name,phone),collector:collectors(name),installments:loan_installments(id,installment_no,due_on,expected_principal,expected_interest,principal_paid,interest_paid,penalty_assessed,penalty_paid,status)")
+    .eq("status", "active");
+  if (error) return { data: null, error: error.message };
+
+  const rows: SmsDueRow[] = [];
+  for (const loan of (data ?? []) as unknown as Array<Record<string, unknown>>) {
+    const borrower = Array.isArray(loan.borrower) ? loan.borrower[0] : loan.borrower;
+    const collector = Array.isArray(loan.collector) ? loan.collector[0] : loan.collector;
+    const installments = Array.isArray(loan.installments) ? loan.installments : [];
+    for (const installment of installments as Array<Record<string, unknown>>) {
+      const principal = Math.max(0, Number(installment.expected_principal ?? 0) - Number(installment.principal_paid ?? 0));
+      const interest = Math.max(0, Number(installment.expected_interest ?? 0) - Number(installment.interest_paid ?? 0));
+      const penalty = Math.max(0, Number(installment.penalty_assessed ?? 0) - Number(installment.penalty_paid ?? 0));
+      const amountRemaining = principal + interest + penalty;
+      if (amountRemaining <= 0 || installment.status === "paid" || installment.status === "waived") continue;
+      rows.push({
+        installmentId: String(installment.id), loanId: String(loan.id),
+        borrowerName: String((borrower as Record<string, unknown> | null)?.full_name ?? loan.borrower_name ?? "Borrower"),
+        borrowerPhone: loan.borrower_phone == null
+          ? ((borrower as Record<string, unknown> | null)?.phone == null ? null : String((borrower as Record<string, unknown>).phone))
+          : String(loan.borrower_phone),
+        accountType: String(loan.account_type ?? "in_house"),
+        collectorName: collector && typeof collector === "object" ? String((collector as Record<string, unknown>).name ?? "") || null : null,
+        installmentNo: Number(installment.installment_no ?? 0), dueOn: String(installment.due_on),
+        scheduledAmount: Number(installment.expected_principal ?? 0) + Number(installment.expected_interest ?? 0),
+        amountRemaining, status: String(installment.status ?? "pending"),
+      });
+    }
+  }
+  rows.sort((a, b) => a.dueOn.localeCompare(b.dueOn) || a.borrowerName.localeCompare(b.borrowerName));
+  return { data: rows, error: null };
 }
 
 export async function fetchSmsTemplates(includeInactive = false): Promise<ServiceResult<SmsTemplate[]>> {

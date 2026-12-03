@@ -1829,6 +1829,21 @@
 .sms-confirm-summary { display: flex; flex-direction: column; gap: 6px; padding: 12px 0; font-size: 13px; color: var(--text); }
 .sms-result { margin-bottom: 16px; padding: 12px 16px; border-radius: 10px; color: var(--text-strong); background: rgba(120, 200, 140, 0.12); border: 1px solid rgba(120, 200, 140, 0.35); }
 .sms-result ul { margin-bottom: 0; }
+.sidebar-item-nested { margin-left: 29px; }
+.sidebar-item-nested .sidebar-link { min-height: 34px; padding-top: 6px; padding-bottom: 6px; font-size: 12px; }
+.sidebar-item-nested .sidebar-icon { width: 19px; font-size: 12px; }
+.sms-dues-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 18px; }
+.sms-dues-tab { padding: 8px 13px; border: 1px solid var(--border-soft); border-radius: 999px; color: var(--text); background: rgba(255,255,255,.035); font-size: 12px; text-decoration: none; }
+.sms-dues-tab:hover, .sms-dues-tab-active { color: var(--gold-200); border-color: var(--border); background: var(--accent-soft); }
+.sms-dues-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.sms-dues-panel-header { align-items: center; gap: 14px; }
+.sms-dues-month { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 11px; }
+.sms-dues-month .input { min-width: 150px; }
+.sms-dues-subtext { display: block; margin-top: 4px; color: #ffc2ad; }
+.sms-dues-table { min-width: 1010px; }
+.sms-dues-table .table-person small { max-width: 250px; }
+.sms-due-actions { display: flex; align-items: center; gap: 8px; }
+.sms-due-actions .button-link { padding: 7px 10px; font-size: 11px; white-space: nowrap; }
 .sms-template-textarea { resize: vertical; min-height: 130px; font: inherit; }
 .sms-button-row { display: flex; flex-wrap: wrap; gap: 10px; }
 .sms-active-toggle { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; }
@@ -1848,6 +1863,8 @@
 @media (max-width: 800px) {
   .sms-layout { grid-template-columns: 1fr; }
   .sms-recipient-balance { font-size: 12px; }
+  .sms-dues-summary { grid-template-columns: 1fr; }
+  .sms-dues-panel-header { align-items: flex-start; flex-direction: column; }
 }
 
 .inhouse-import-summary {

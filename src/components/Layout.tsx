@@ -13,6 +13,8 @@ const sidebarItems = [
   { to: "/borrowers", label: "Borrowers", icon: "♧" },
   { to: "/loans", label: "Loans", icon: "₱" },
   { to: "/sms", label: "SMS Reminders", icon: "✉" },
+  { to: "/sms/upcoming", label: "Upcoming Dues", icon: "◷", nested: true },
+  { to: "/sms/overdues", label: "Overdues", icon: "!", nested: true },
   { to: "/sms-activity", label: "SMS Activity", icon: "◷" },
 ] as const;
 
@@ -75,7 +77,7 @@ export function AppShell() {
           <p className="sidebar-section">Menu</p>
           <ul className="sidebar-list">
             {sidebarItems.map((item) => (
-              <li key={item.to} className="sidebar-item">
+              <li key={item.to} className={`sidebar-item${"nested" in item && item.nested ? " sidebar-item-nested" : ""}`}>
                 <NavLink
                   to={item.to}
                   className={({ isActive }) =>

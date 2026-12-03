@@ -111,7 +111,7 @@ supabase/functions/sms-dispatch/types.ts
 2. Resolve eligible loans/installments from Supabase on the server. Do not trust client-supplied borrower phone, balance, loan status, or arbitrary message body. For an AppSheet event, resolve the supplied stable loan key against trusted data or explicitly validate its signed source.
 3. Select an active template and render only allow-listed variables. Escape/limit values, reject unresolved placeholders, and enforce provider message constraints once confirmed.
 4. Validate/normalize the recipient to the provider-supported PH format. Create/reserve an idempotent log entry before the external call. Check the app daily cap atomically to prevent concurrent requests from bypassing it.
-5. If application dry-run is enabled, record `dry_run` and do not call MAXXtext. Otherwise POST the documented API payload with `appkey` header, JSON content type, encoded `fullmesq`, approved `originator`, `format: "json"`, and appropriate `client_outboxnum`. Use `blackhole: 1` only for a deliberate provider integration check.
+5. If application dry-run is enabled, record `dry_run` and do not call MAXXtext. Otherwise POST the provider sample cURL payload with `appkey` header, JSON content type, `mobilenum`, `originator`, plain-text `fullmesg`, and `format: "json"`. The PDF's parameter table and sample cURL disagree on URL encoding; the deployed request follows the working sample cURL. Add optional `blackhole` or `client_outboxnum` only after Synermaxx confirms their body format.
 6. Parse HTTP and JSON responses. ACK/code 200 → `sent` with `transid`; NACK, invalid JSON, timeout, or network error → `failed` with sanitized diagnostics. Return per-recipient results, not only a total.
 7. Apply bounded timeouts and rate limiting only after Synermaxx confirms allowed throughput. Do not blindly retry ambiguous failures.
 
@@ -119,7 +119,7 @@ Use Supabase Edge Function secrets for `MAXXTEXT_APPKEY`, `MAXXTEXT_API_URL`, `M
 
 ## 5. Scheduling and Reminder Rules
 
-Prefer a scheduled server-side job (Supabase Cron/pg_cron or a controlled external scheduler) that calls the Edge Function. First confirm the project’s enabled scheduling facilities and deployment process. Compute dates in `Asia/Manila`, while persisting due/scheduled dates as ISO dates. Query pending installments from `loan_installments`, joined to active loans and borrower contacts; deduplicate per installment and reminder offset. Do not add an AppSheet bot until the data ownership/source integration is confirmed.
+Prefer a scheduled server-side job (Supabase Cron/pg_cron or a controlled external scheduler) that calls the Edge Function. First confirm the project’s enabled scheduling facilities and deployment process. Compute dates in `Asia/Manila`, while persisting due/scheduled dates as ISO dates. Query pending installments from `loan_installments`, joined to active loans and borrower contacts; deduplicate per installment and reminder offset, and skip an installment if it already has a successful SMS log for the current Manila day. Do not add an AppSheet bot until the data ownership/source integration is confirmed.
 
 Initial rules, configurable offsets, and consent gates:
 

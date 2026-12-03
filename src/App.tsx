@@ -20,6 +20,7 @@ import { DailyCashPositionPage } from "./components/DailyCashPositionPage";
 import { SmsBlastPage } from "./components/SmsBlastPage";
 import { SmsLogPage } from "./components/SmsLogPage";
 import { SmsTemplatesPage } from "./components/SmsTemplatesPage";
+import { SmsDuesPage } from "./components/SmsDuesPage";
 import { JamoNhImportPage } from "./components/JamoNhImportPage";
 import { BorrowersPage, LoansPage } from "./components/BorrowersLoansPages";
 import { AppShell } from "./components/Layout";
@@ -205,6 +206,8 @@ function App() {
             <Route path="/loans/new" element={<LoansPage />} />
             <Route path="/loans/:id" element={<LoansPage />} />
             <Route path="/sms" element={<SmsBlastPage />} />
+            <Route path="/sms/upcoming" element={<SmsDuesPage mode="upcoming" />} />
+            <Route path="/sms/overdues" element={<SmsDuesPage mode="overdue" />} />
             <Route path="/sms-activity" element={<SmsLogPage />} />
             <Route path="/sms-templates" element={<SmsTemplatesPage />} />
             <Route path="/jamo-nh-import" element={<JamoNhImportPage />} />

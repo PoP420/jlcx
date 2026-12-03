@@ -133,12 +133,22 @@ async function runScheduled(request: Request): Promise<Response> {
       : { data: [], error: null };
     if (priorError) throw priorError;
     const completedKeys = new Set((priorLogs ?? []).map((row) => String(row.idempotency_key)));
+    const installmentIds = [...new Set((installments ?? []).map((row) => String(row.id)))];
+    const dayStart = new Date(`${today}T00:00:00+08:00`).toISOString();
+    const dayEnd = new Date(`${addDays(today, 1)}T00:00:00+08:00`).toISOString();
+    const { data: sentToday, error: sentTodayError } = installmentIds.length
+      ? await admin.from("sms_send_log").select("installment_id")
+        .in("installment_id", installmentIds).eq("status", "sent")
+        .gte("created_at", dayStart).lt("created_at", dayEnd)
+      : { data: [], error: null };
+    if (sentTodayError) throw sentTodayError;
+    const alreadyRemindedToday = new Set((sentToday ?? []).map((row) => String(row.installment_id)));
 
     const collectors = new Map<string, { loanId: string; name: string; phone: string; loans: Set<string> }>();
     for (const row of installments ?? []) {
       if (results.length >= batchLimit) break;
       const idempotencyKey = `${window.direction === "before" ? "due" : "overdue"}:${row.id}:${window.days}:${today}`;
-      if (completedKeys.has(idempotencyKey)) continue;
+      if (completedKeys.has(idempotencyKey) || alreadyRemindedToday.has(String(row.id))) continue;
       const loan = asRecord(row.loan) ?? {};
       const borrower = asRecord(loan.borrower);
       const due = Math.max(0,

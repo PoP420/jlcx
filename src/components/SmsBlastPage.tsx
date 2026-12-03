@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   fetchSmsLoans,
   fetchSmsConfig,
@@ -14,6 +15,8 @@ import {
 const templateFields = ["borrower_name", "amount_due", "outstanding_balance", "due_date", "collector_name", "collector_phone"];
 
 export function SmsBlastPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const preselectedLoanId = searchParams.get("loanId");
   const [loans, setLoans] = useState<SmsLoan[]>([]);
   const [templates, setTemplates] = useState<SmsTemplate[]>([]);
   const [dryRun, setDryRun] = useState(true);
@@ -44,6 +47,13 @@ export function SmsBlastPage() {
     });
     return () => { active = false; };
   }, [revision]);
+
+  useEffect(() => {
+    if (!preselectedLoanId || !loans.some((loan) => loan.id === preselectedLoanId)) return;
+    setSelectedIds([preselectedLoanId]);
+    setResults(null);
+    setSearchParams({}, { replace: true });
+  }, [loans, preselectedLoanId, setSearchParams]);
 
   const selectedLoans = useMemo(
     () => loans.filter((loan) => selectedIds.includes(loan.id)),

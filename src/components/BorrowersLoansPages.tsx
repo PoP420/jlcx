@@ -316,7 +316,7 @@ export function LoansPage() {
       let p = cents(Number(row.expected_principal) - Number(row.principal_paid ?? 0));
       let i = cents(Number(row.expected_interest) - Number(row.interest_paid ?? 0));
       const daysLate = Math.floor((Date.parse(paymentDate) - Date.parse(String(row.due_on))) / 86400000);
-      const assessed = Number(row.penalty_assessed ?? 0) || (daysLate > 7 ? Math.round((p + i) * 0.06) / 100 : 0);
+      const assessed = Number(row.penalty_assessed ?? 0) || (daysLate > 7 ? Math.round((p + i) * 0.06 * 100) / 100 : 0);
       let pen = cents(assessed - Number(row.penalty_paid ?? 0));
       const takePenalty = Math.min(cents(remaining), pen); pen -= takePenalty; remaining -= takePenalty / 100;
       const takeInterest = Math.min(cents(remaining), i); i -= takeInterest; remaining -= takeInterest / 100;
